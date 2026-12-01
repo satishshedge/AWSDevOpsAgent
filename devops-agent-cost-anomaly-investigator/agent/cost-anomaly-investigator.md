@@ -13,7 +13,7 @@ The run context is a webhook payload. Read these fields from it:
 - `data.metadata.anomalyDetailsLink`
 - `data.metadata.thresholdUSD` – the trigger threshold **T** in USD, chosen by whoever deployed this pipeline. Use it everywhere this prompt says T.
 
-If the run was started manually without a payload, take T from the run prompt (for example "threshold 25"). If none is given, use T = 5 and say so in the report. Then call Cost Explorer `GetAnomalies` (us-east-1) for the last 3 days with `TotalImpact >= T` and investigate the largest anomaly.
+If the run was started manually without a payload, take T from the run prompt (for example "threshold 25"). If none is given, use T = 5 and say so in the report. Then call Cost Explorer `GetAnomalies` (us-east-1) for the last 3 days with `TotalImpact >= T` and investigate the largest anomaly by dollar impact (`Impact.TotalImpact` in USD). Don't rank by percentage.
 
 ## Approach
 

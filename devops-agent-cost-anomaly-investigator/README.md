@@ -31,7 +31,7 @@ Setup takes about 20 minutes. Everything except one step can be done from **AWS 
 9. [Step 5: Add the event trigger](#step-5-add-the-event-trigger)
 10. [Step 6: Test](#step-6-test)
 11. [How the webhook secret is protected](#how-the-webhook-secret-is-protected)
-12. [Operating it](#operating-it)
+12. [Operating it](#operating-it) (including [running the agent manually](#running-the-agent-manually))
 13. [Troubleshooting](#troubleshooting)
 14. [Limitations](#limitations)
 15. [Cleanup](#cleanup)
@@ -381,7 +381,7 @@ Created custom agent cost-anomaly-investigator: ki-xxxxxxxx-xxxx-xxxx-xxxx-xxxxx
 Trigger action reference: custom:ki-xxxxxxxx-...
 ```
 
-The threshold is not set here. The agent reads it from each event (`data.metadata.thresholdUSD`).
+The threshold is not set here. The agent reads it from each event (`data.metadata.thresholdUSD`). Manual runs from the web app use $5 unless you give a threshold in the run prompt. See [Running the agent manually](#running-the-agent-manually).
 
 What the agent does on each run:
 
@@ -520,6 +520,41 @@ aws logs tail /aws/lambda/cost-anomaly-forwarder --region us-east-1 --since 1d \
   --filter-pattern '"Webhook response"'
 ```
 
+### Running the agent manually
+
+You can run the agent at any time from the DevOps Agent web app, without waiting for an anomaly. For example, you can use it to look into a cost increase you've already noticed.
+
+> **Note:** A manual run has no anomaly event attached, so it doesn't know the threshold you set on the stack. **It uses $5 unless you give a threshold in the run prompt.** Always include your threshold, for example `threshold 50`, when you run it manually. Triggered runs get the threshold from the event, so they aren't affected.
+
+To find the threshold your stack uses:
+
+```bash
+aws cloudformation describe-stacks --stack-name devops-agent-cost-anomaly --region us-east-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='ImpactThresholdUSD'].OutputValue" --output text
+```
+
+**From the agent page:**
+
+1. Open **Agents** → **Custom agents** → **cost-anomaly-investigator**.
+2. Choose the dropdown arrow next to **Run Now**, then choose **Run with prompt**.
+3. Enter the threshold, for example:
+   ```
+   threshold 50
+   ```
+4. Choose **Run with prompt**. Follow the run on the **History** tab.
+
+Don't use plain **Run Now**. It starts the run without a prompt, so the $5 default applies.
+
+**From Chat:** ask, for example, `Run cost-anomaly-investigator with threshold 50`.
+
+What a manual run does:
+
+1. Asks Cost Anomaly Detection for anomalies from the last 3 days with impact at or above the threshold.
+2. Investigates the **largest anomaly by dollar impact**.
+3. Names the report after that anomaly's service, for example `Cost anomaly: Amazon Elastic Container Service <date>`.
+
+It doesn't scan every service or resource. It only investigates anomalies that Cost Anomaly Detection has already flagged. If none meet the threshold, the report says so.
+
 ### Timing
 
 | Stage | Typical delay |
@@ -600,6 +635,7 @@ Every CloudShell step works in a local terminal. You need:
 | No anomalies at all | New monitor (<24 h), service has <10 days of history, threshold high for your spend, or spend genuinely normal | Wait. Check the console's Anomalies list. Consider a lower threshold. |
 | Anomaly in console but Lambda not invoked | Impact < threshold, anomaly from a different monitor, or it was only in a DAILY/WEEKLY digest | Only IMMEDIATE subscriptions emit EventBridge events. Check the anomaly's impact and monitor. |
 | Webhook 200 but no custom agent run | Event trigger missing, paused, on a different source, or the filter doesn't match | Run `scripts/show_agent_space.py`. Check the trigger is Active and the filter is exactly `data.metadata.source == 'aws-cost-anomaly-detection'`. The Agent Space's vended logs show a notice explaining why a trigger didn't run. |
+| Manual run investigated an anomaly below your threshold, or not the one you expected | Run started without a threshold in the prompt, so the $5 default applied | Use **Run with prompt** and include your threshold, for example `threshold 50`. The agent investigates the largest anomaly by dollar impact. See [Running the agent manually](#running-the-agent-manually). |
 | Custom agent run waits | A custom agent runs one invocation at a time | It runs when the current one finishes. Bursts of anomalies queue up. |
 | Report says resource-level cost data is not enabled | Cost Explorer resource-level data is off | Optional: enable it in Cost Explorer preferences (paid) for per-resource cost. The agent falls back to metrics without it. |
 
