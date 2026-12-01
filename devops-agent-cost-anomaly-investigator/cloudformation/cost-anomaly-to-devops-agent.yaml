@@ -1,0 +1,347 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Cost anomaly (>= $N impact) -> AWS DevOps Agent custom agent.
+  Cost Anomaly Detection IMMEDIATE subscription -> EventBridge "Anomaly Detected" event ->
+  Lambda that HMAC-signs and POSTs the anomaly to the DevOps Agent generic webhook,
+  which starts the cost-anomaly-investigator custom agent through its event trigger.
+  Deploy in us-east-1 (Cost Anomaly Detection home region).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Trigger
+        Parameters:
+          - ImpactThresholdUSD
+          - AnomalyMonitorArn
+      - Label:
+          default: AWS DevOps Agent
+        Parameters:
+          - WebhookUrl
+      - Label:
+          default: Naming
+        Parameters:
+          - ResourcePrefix
+    ParameterLabels:
+      ImpactThresholdUSD:
+        default: Trigger threshold (USD)
+      AnomalyMonitorArn:
+        default: Cost Anomaly Detection monitor ARN (AWS services)
+      WebhookUrl:
+        default: DevOps Agent HMAC webhook URL
+      ResourcePrefix:
+        default: Resource name prefix
+
+Parameters:
+  ResourcePrefix:
+    Type: String
+    Default: cost-anomaly
+    AllowedPattern: '[a-z0-9-]+'
+    MaxLength: 30
+
+  AnomalyMonitorArn:
+    Type: String
+    Description: Existing Cost Anomaly Detection monitor (AWS services / SERVICE dimension)
+
+  ImpactThresholdUSD:
+    Type: Number
+    MinValue: 1
+    ConstraintDescription: Must be a number of US dollars, 1 or more (for example 5, 25 or 100).
+    Description: >-
+      Trigger threshold in USD. A service's anomaly starts the investigation when its impact
+      (actual - expected daily spend) is at least this amount. The custom agent uses the same value
+      for its 7-day check. Example: 5, 25, 100.
+
+  WebhookUrl:
+    Type: String
+    NoEcho: true
+    Description: DevOps Agent generic (HMAC) webhook URL. The HMAC secret is NOT a parameter; set it with scripts/set_webhook_secret.py after deployment.
+
+Resources:
+
+  # ------------------------------------------------------------
+  # Cost Anomaly Detection: IMMEDIATE subscription (emits EventBridge events)
+  # ------------------------------------------------------------
+
+  AnomalyTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ResourcePrefix}-alerts'
+      Tags:
+        - Key: devopsagent
+          Value: 'true'
+
+  AnomalyTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref AnomalyTopic
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AWSAnomalyDetectionSNSPublishingPermissions
+            Effect: Allow
+            Principal:
+              Service: costalerts.amazonaws.com
+            Action: SNS:Publish
+            Resource: !Ref AnomalyTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  AnomalySubscription:
+    Type: AWS::CE::AnomalySubscription
+    DependsOn: AnomalyTopicPolicy
+    Properties:
+      SubscriptionName: !Sub '${ResourcePrefix}-immediate-${ImpactThresholdUSD}usd'
+      MonitorArnList:
+        - !Ref AnomalyMonitorArn
+      Frequency: IMMEDIATE
+      Subscribers:
+        - Type: SNS
+          Address: !Ref AnomalyTopic
+      ThresholdExpression: !Sub |
+        {"Dimensions": {"Key": "ANOMALY_TOTAL_IMPACT_ABSOLUTE", "MatchOptions": ["GREATER_THAN_OR_EQUAL"], "Values": ["${ImpactThresholdUSD}"]}}
+
+  # ------------------------------------------------------------
+  # Webhook secret
+  # ------------------------------------------------------------
+
+  # Created with a random placeholder. The real HMAC secret is written afterwards
+  # with scripts/set_webhook_secret.py, so it never appears in the template,
+  # stack parameters or the command line. Stack updates leave the value alone.
+  WebhookSecretValue:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${ResourcePrefix}/devops-agent-webhook-secret'
+      Description: HMAC signing secret for the DevOps Agent generic webhook (set with scripts/set_webhook_secret.py)
+      GenerateSecretString:
+        PasswordLength: 32
+        ExcludePunctuation: true
+
+  # ------------------------------------------------------------
+  # Lambda: anomaly event -> HMAC-signed DevOps Agent webhook
+  # ------------------------------------------------------------
+
+  ForwarderLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ResourcePrefix}-forwarder'
+      RetentionInDays: 14
+
+  ForwarderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ResourcePrefix}-forwarder-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: forwarder
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt ForwarderLogGroup.Arn
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref WebhookSecretValue
+
+  Forwarder:
+    Type: AWS::Lambda::Function
+    DependsOn: ForwarderLogGroup
+    Properties:
+      FunctionName: !Sub '${ResourcePrefix}-forwarder'
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt ForwarderRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          WEBHOOK_URL: !Ref WebhookUrl
+          SECRET_ARN: !Ref WebhookSecretValue
+          MIN_IMPACT_USD: !Ref ImpactThresholdUSD
+      Code:
+        ZipFile: |
+          import base64, hashlib, hmac, json, os
+          from datetime import datetime, timezone
+          import boto3, urllib3
+
+          http = urllib3.PoolManager()
+          WEBHOOK_URL = os.environ['WEBHOOK_URL']
+          MIN_IMPACT = float(os.environ.get('MIN_IMPACT_USD', '5'))
+          _secret = None
+
+          def secret(refresh=False):
+              # Cached per Lambda environment; refresh=True re-reads after a rotation.
+              global _secret
+              if _secret is None or refresh:
+                  _secret = boto3.client('secretsmanager').get_secret_value(
+                      SecretId=os.environ['SECRET_ARN'])['SecretString']
+              return _secret
+
+          def money(v):
+              try:
+                  return float(v)
+              except (TypeError, ValueError):
+                  return 0.0
+
+          def priority(impact):
+              if impact >= 100: return 'HIGH'
+              if impact >= 25: return 'MEDIUM'
+              return 'LOW'
+
+          def build_payload(event, now):
+              d = event.get('detail', {})
+              imp = d.get('impact', {})
+              total = money(imp.get('totalImpact'))
+              actual = money(imp.get('totalActualSpend'))
+              expected = money(imp.get('totalExpectedSpend'))
+              service = d.get('dimensionValue') or 'Unknown service'
+              start = (d.get('anomalyStartDate') or '')[:10]
+              end = (d.get('anomalyEndDate') or '')[:10]
+              account = d.get('accountId') or event.get('account', '')
+              causes = d.get('rootCauses') or []
+              cause_lines = '\n'.join(
+                  f"- service={c.get('service')} region={c.get('region')} "
+                  f"usageType={c.get('usageType')} account={c.get('linkedAccount')} "
+                  f"contribution=${money((c.get('impact') or {}).get('contribution')):.2f}"
+                  for c in causes[:10]) or '- (none reported)'
+              description = (
+                  f"AWS Cost Anomaly Detection flagged {service} in account {account}.\n"
+                  f"Anomaly window: {start} to {end}\n"
+                  f"Actual spend: ${actual:.2f} | Expected: ${expected:.2f} | "
+                  f"Impact: +${total:.2f} ({money(imp.get('totalImpactPercentage')):.1f}%)\n"
+                  f"Monitor: {d.get('monitorName')}\n"
+                  f"Root causes reported by Cost Anomaly Detection:\n{cause_lines}\n"
+                  f"Anomaly details: {d.get('anomalyDetailsLink')}\n"
+                  f"Trigger threshold: ${MIN_IMPACT:.2f}\n\n"
+                  f"Identify what caused the additional cost compared to the trailing "
+                  f"7-day daily average."
+              )
+              return {
+                  "eventType": "incident",
+                  "incidentId": f"cost-anomaly-{d.get('anomalyId', 'unknown')}-{end}",
+                  "action": "created",
+                  "priority": priority(total),
+                  "title": f"Cost anomaly: {service} +${total:.2f} above expected",
+                  "description": description,
+                  "timestamp": now.strftime('%Y-%m-%dT%H:%M:%S.000Z'),
+                  "service": service,
+                  "data": {
+                      "metadata": {
+                          "source": "aws-cost-anomaly-detection",
+                          "thresholdUSD": MIN_IMPACT,
+                          "anomalyId": d.get('anomalyId'),
+                          "service": service,
+                          "accountId": account,
+                          "anomalyStartDate": start,
+                          "anomalyEndDate": end,
+                          "totalImpactUSD": round(total, 2),
+                          "totalActualSpendUSD": round(actual, 2),
+                          "totalExpectedSpendUSD": round(expected, 2),
+                          "monitorArn": d.get('monitorArn'),
+                          "anomalyDetailsLink": d.get('anomalyDetailsLink'),
+                          "rootCauses": causes[:10]
+                      }
+                  }
+              }
+
+          def lambda_handler(event, context):
+              print(f"Received event: {json.dumps(event)}")
+              total = money(event.get('detail', {}).get('impact', {}).get('totalImpact'))
+              if total < MIN_IMPACT:
+                  print(f"Impact ${total:.2f} below threshold ${MIN_IMPACT:.2f}, skipping")
+                  return {'skipped': True}
+
+              payload = build_payload(event, datetime.now(timezone.utc))
+              body = json.dumps(payload)
+              ts = payload['timestamp']
+
+              def post(key):
+                  sig = base64.b64encode(hmac.new(
+                      key.encode('utf-8'), f"{ts}:{body}".encode('utf-8'),
+                      hashlib.sha256).digest()).decode('utf-8')
+                  return http.request('POST', WEBHOOK_URL, body=body, headers={
+                      'Content-Type': 'application/json',
+                      'x-amzn-event-timestamp': ts,
+                      'x-amzn-event-signature': sig,
+                  })
+
+              print(f"Sending webhook: {payload['title']} (incidentId={payload['incidentId']})")
+              resp = post(secret())
+              if resp.status in (401, 403):
+                  # Signature rejected. The secret may have been rotated since this
+                  # environment cached it.
+                  print(f"Webhook returned {resp.status}, re-reading secret and retrying once")
+                  resp = post(secret(refresh=True))
+              print(f"Webhook response: {resp.status} - {resp.data.decode('utf-8')}")
+              if resp.status in (401, 403):
+                  print("ERROR: signature rejected. Store the full current HMAC secret "
+                        "(44 characters, ends with '=') with scripts/set_webhook_secret.py. "
+                        "The stack starts with a placeholder.")
+              if resp.status not in (200, 202):
+                  # Raise so EventBridge/Lambda async retries the delivery
+                  raise RuntimeError(f"Webhook failed: {resp.status}")
+              return {'incidentId': payload['incidentId'], 'status': resp.status}
+
+  # ------------------------------------------------------------
+  # EventBridge: Cost Anomaly Detection event -> Lambda
+  # ------------------------------------------------------------
+
+  AnomalyRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ResourcePrefix}-to-devops-agent'
+      Description: Forward cost anomalies above threshold to the DevOps Agent custom agent
+      EventPattern:
+        source:
+          - aws.ce
+        detail-type:
+          - Anomaly Detected
+        detail:
+          monitorArn:
+            - !Ref AnomalyMonitorArn
+          impact:
+            totalImpact:
+              - numeric: ['>=', !Ref ImpactThresholdUSD]
+      Targets:
+        - Id: forwarder
+          Arn: !GetAtt Forwarder.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 8
+            MaximumEventAgeInSeconds: 3600
+
+  AnomalyRulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Forwarder
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt AnomalyRule.Arn
+
+Outputs:
+  AnomalySubscriptionArn:
+    Value: !Ref AnomalySubscription
+  AnomalyTopicArn:
+    Value: !Ref AnomalyTopic
+  EventRuleName:
+    Value: !Ref AnomalyRule
+  ForwarderFunction:
+    Value: !Ref Forwarder
+  ForwarderLogGroup:
+    Value: !Ref ForwarderLogGroup
+  WebhookSecretArn:
+    Description: Secrets Manager secret holding the HMAC secret (set with scripts/set_webhook_secret.py)
+    Value: !Ref WebhookSecretValue
+  ImpactThresholdUSD:
+    Description: Trigger threshold in USD (used by the subscription, the rule and the custom agent)
+    Value: !Ref ImpactThresholdUSD

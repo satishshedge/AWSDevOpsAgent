@@ -1,0 +1,20 @@
+# Webhook credentials downloaded from the DevOps Agent web app. Never commit these.
+*.csv
+
+# Local environment and secrets
+.env
+.env.*
+.venv/
+venv/
+
+# Python
+__pycache__/
+*.pyc
+
+# CloudShell / packaging artifacts
+*.zip
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

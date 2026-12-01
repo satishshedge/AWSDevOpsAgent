@@ -1,0 +1,18 @@
+# Credentials downloaded from consoles (for example DevOps Agent webhook secrets). Never commit these.
+*.csv
+.env
+.env.*
+
+# Local environments and caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Packaging artifacts
+*.zip
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

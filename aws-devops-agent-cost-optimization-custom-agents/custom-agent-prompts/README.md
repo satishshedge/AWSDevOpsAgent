@@ -21,7 +21,7 @@ system prompt for one service-specific cost optimization agent.
 4. Paste the raw GitHub URL for the service prompt. For example:
 
    ```text
-   https://raw.githubusercontent.com/satishshedge/AWSDevOpsAgent/main/custom-agent-prompts/ec2-instances.md
+   https://raw.githubusercontent.com/satishshedge/AWSDevOpsAgent/main/aws-devops-agent-cost-optimization-custom-agents/custom-agent-prompts/ec2-instances.md
    ```
 
 5. Choose **Import agent**.
