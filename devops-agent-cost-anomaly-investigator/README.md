@@ -114,7 +114,7 @@ Prefer your own machine? Every CloudShell step also works in a local terminal wi
 CloudShell uses the permissions of the identity you're signed in to the console with. That identity needs:
 
 - **us-east-1:** CloudFormation; IAM (create role); Lambda; EventBridge; SNS; Secrets Manager (`secretsmanager:PutSecretValue` on the stack's secret); CloudWatch Logs; Cost Explorer (`ce:*AnomalySubscription*`, `ce:GetAnomalyMonitors`); CloudShell (`cloudshell:*`, or the `AWSCloudShellFullAccess` managed policy).
-- **DevOps Agent:** `aidevops:ListAssets`, `aidevops:CreateAsset`, `aidevops:UpdateAsset`, `aidevops:UpdateAssetFile`, `aidevops:GetAgentSpace`, `aidevops:ListAssociations`, `aidevops:ListWebhooks`, `aidevops:ListTriggers`.
+- **DevOps Agent:** `aidevops:ListAgentSpaces`, `aidevops:ListAssets`, `aidevops:CreateAsset`, `aidevops:UpdateAsset`, `aidevops:UpdateAssetFile`, `aidevops:GetAgentSpace`, `aidevops:ListAssociations`, `aidevops:ListWebhooks`, `aidevops:ListTriggers`.
 - `iam:SimulatePrincipalPolicy`, used by the check script only.
 - Access to the DevOps Agent web app.
 
@@ -190,12 +190,31 @@ export THRESHOLD_USD=5        # your trigger threshold in USD (1 or more), for e
 
 ### 1.2 DevOps Agent Space ID and Region
 
-DevOps Agent console → your Agent Space. The ID is the last part of the Agent Space ARN, `arn:aws:aidevops:<region>:<account>:agentspace/<AGENT_SPACE_ID>`.
+List the Agent Spaces in this account. The script checks every Region where DevOps Agent is available, and it's read-only.
 
 ```bash
-export AGENT_SPACE_ID=<your-agent-space-id>
-export AGENT_SPACE_REGION=ap-south-1   # Region of your Agent Space
+python3 scripts/list_agent_spaces.py
 ```
+
+Example output:
+
+```
+Checking 15 Region(s) for DevOps Agent Spaces...
+
+NAME                           AGENT SPACE ID                         REGION
+my-agent-space                 1a2b3c4d-1111-2222-3333-444455556666   ap-south-1
+
+Run these to set the values for step 1.2:
+  export AGENT_SPACE_ID=1a2b3c4d-1111-2222-3333-444455556666
+  export AGENT_SPACE_REGION=ap-south-1
+```
+
+Copy and run the two `export` lines it prints. If you have more than one Agent Space, it prints a pair of export commands for each one, so run the pair for the space you want.
+
+- To check only some Regions: `--region ap-south-1 --region us-east-1`.
+- For AWS GovCloud (US-West): add `--include-govcloud`.
+
+You can also find the ID in the DevOps Agent console: open your Agent Space. The ID is the last part of its ARN, `arn:aws:aidevops:<region>:<account>:agentspace/<AGENT_SPACE_ID>`.
 
 ### 1.3 Cost Anomaly Detection monitor for AWS services
 
@@ -617,6 +636,7 @@ Every CloudShell step works in a local terminal. You need:
 | `agent/cost-anomaly-investigator.md` | Custom agent instructions (system prompt). The threshold is read from each event. |
 | `scripts/set_webhook_secret.py` | Store the HMAC secret in Secrets Manager from a hidden prompt or stdin |
 | `scripts/deploy_custom_agent.py` | Create or update the custom agent |
+| `scripts/list_agent_spaces.py` | Read-only: list Agent Spaces across Regions and print the step 1.2 export commands |
 | `scripts/show_agent_space.py` | Read-only check of role permissions, webhook, custom agent and trigger |
 | `scripts/send-test-anomaly.sh` | Send a synthetic anomaly (default 1.5 × threshold) to the forwarder. Starts real agent runs. |
 | `scripts/cleanup.sh` | Delete the pipeline stack |
